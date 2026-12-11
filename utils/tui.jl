@@ -21,7 +21,7 @@ module TUI
 
 using Base.Threads: Atomic, atomic_add!
 
-export is_tty, GPUBoard, GridView,
+export is_tty, GPUBoard, JobBoard, job_started!, job_finished!, GridView,
        update!, mark_running!, mark_done!, mark_failed!
 
 # ---------------------------------------------------------------------------
@@ -191,6 +191,37 @@ function render!(board::GPUBoard, idx::Integer, variant_changed::Bool)
     end
   end
 end
+
+# ---------------------------------------------------------------------------
+# JobBoard — many jobs per device, counted
+# ---------------------------------------------------------------------------
+
+"""
+    JobBoard(device_names, totals)
+
+A `GPUBoard` row per device for runs where many jobs share a device: each row
+shows how many jobs are running, how many of its `totals[d]` have finished, and
+the job that last started. Thread-safe.
+"""
+struct JobBoard
+  board::GPUBoard
+  running::Vector{Int}
+  done::Vector{Int}
+  totals::Vector{Int}
+  lock::ReentrantLock
+end
+JobBoard(device_names::Vector{String}, totals::Vector{Int}) =
+  JobBoard(GPUBoard(device_names; max_iter=max(1, maximum(totals; init=1))), zeros(Int, length(totals)),
+           zeros(Int, length(totals)), totals, ReentrantLock())
+
+function show_counts!(b::JobBoard, device::Integer, label::AbstractString)
+  update!(b.board, device; variant=string(b.running[device], " running · ", label),
+          iter=b.done[device], max_iter=b.totals[device])
+end
+job_started!(b::JobBoard, device::Integer, label::AbstractString) =
+  lock(() -> (b.running[device] += 1; show_counts!(b, device, label)), b.lock)
+job_finished!(b::JobBoard, device::Integer, label::AbstractString) =
+  lock(() -> (b.running[device] -= 1; b.done[device] += 1; show_counts!(b, device, string(label, " ✓"))), b.lock)
 
 # ---------------------------------------------------------------------------
 # Bar builder

@@ -122,13 +122,22 @@ class StudyExportTests(unittest.TestCase):
                 self.assertLess(fig.axes[0].get_ylim()[0], .1)
             exporter.plt.close(fig)
 
-    def test_relative_contours_follow_each_surface_range(self):
-        z = exporter.np.log10(exporter.np.array([[.01, 10.], [1., exporter.FAILED_POINT_CAP]]))
-        levels = 10**exporter.relative_levels(z, True)
-        self.assertEqual(len(levels), exporter.RELATIVE_CONTOURS)
-        self.assertTrue(((levels > .01) & (levels < 10.)).all())
-        self.assertAlmostEqual(levels[1], .1)
-        self.assertEqual(len(exporter.relative_levels(exporter.np.zeros((2, 2)), True)), 0)
+    def test_contours_use_fixed_levels_shared_by_the_figure(self):
+        log = exporter.np.log10
+        narrow = log(exporter.np.array([[.28, .9], [1.0, exporter.FAILED_POINT_CAP]]))
+        wide = log(exporter.np.array([[3e-4, .05], [.6, 1.3]]))
+        # 1, 2 and 5 × 10^k inside the range; failed points are ignored.
+        self.assertEqual(exporter.fixed_levels([narrow], True), [.5])
+        # A figure's panels share one set: the union of their ranges, never each panel's own.
+        shared = exporter.fixed_levels([narrow, wide], True, skip=[.1])
+        self.assertEqual(shared, [5e-4, 1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2, .2, .5, 1.0])
+        self.assertNotIn(.1, shared)  # drawn separately as the thick tolerance line
+        self.assertEqual([exporter.is_decade(v) for v in (1e-3, 2e-3, .5, 1.0)], [True, False, False, True])
+        # Too many fine levels: whole decades only, then every other decade.
+        self.assertEqual(exporter.fixed_levels([log(exporter.np.array([[3e-9, .4]]))], True),
+                         [1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, .1])
+        self.assertEqual(exporter.fixed_levels([exporter.np.zeros((2, 2))], True), [])
+        self.assertEqual(exporter.fixed_levels([exporter.np.array([[1., 30.]])], False), [2., 5., 10., 20.])
 
     def test_paired_layout_always_places_power_series_first(self):
         row = exporter.paired_figure_row("model", "Model", {

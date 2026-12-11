@@ -430,34 +430,46 @@ function select_bin(buf::BatchBuffers, idx)
 end
 
 """
-    batched_power_series_losses(A, buf::BatchBuffers) → (pde, bc, sup)
+    batched_power_series_columns(A, buf::BatchBuffers; variation=false) → (pde, bc, sup)
 
-The three loss components for a whole bin at once. `A` is the network output,
-`(N1 × nb)` — one column of raw ψ coefficients per ODE.
+The three loss components of every ODE in the bin, each a `1 × nb` row. `A` is the
+network output, `(N1 × nb)` — one column of raw ψ coefficients per ODE. `variation`
+selects descending coefficient weights for all columns (`true`), none (`false`), or
+per column (a `1 × nb` row of 0/1), so differently weighted models can share a bin.
 
 Every operation is a matmul or a broadcast over full arrays: no scalar
 indexing, so this differentiates correctly under Zygote on CPU and GPU alike.
 """
-function batched_power_series_losses(A::AbstractMatrix, buf::BatchBuffers; variation::Bool=false)
+function batched_power_series_columns(A::AbstractMatrix, buf::BatchBuffers; variation=false)
   # PDE residual: Σ_k α_k ⊙ (D_k · A), summed over derivative orders.
   resid = sum(
     (buf.D[k] * A) .* transpose(view(buf.ALPHA, k, :))
     for k in 1:length(buf.D)
   )
-  loss_pde = sum(abs2, resid) / (buf.num_points * buf.nb)
+  pde = sum(abs2.(resid); dims=1) ./ buf.num_points
 
   # BC: u(x₀) and u'(x₀) as 1×nb row vectors, L2 against the targets.
   u_row = transpose(buf.pow_u) * A
   du_row = transpose(buf.pow_du) * A
-  loss_bc = (sum(abs2, u_row .- transpose(view(buf.BC, 1, :))) +
-             sum(abs2, du_row .- transpose(view(buf.BC, 2, :)))) / buf.nb
+  bc = abs2.(u_row .- transpose(view(buf.BC, 1, :))) .+ abs2.(du_row .- transpose(view(buf.BC, 2, :)))
 
   # Supervised: masked MSE against the raw ψ targets.
-  diff = (A .- buf.DATA) .* buf.MASK
-  loss_sup = (variation ? sum(abs2.(diff) .* buf.variation_weights) : sum(abs2, diff)) / (buf.num_supervised * buf.nb)
+  sq = abs2.((A .- buf.DATA) .* buf.MASK)
+  weights = variation === false ? 1 : variation === true ? buf.variation_weights :
+            buf.variation_weights .* variation .+ (1 .- variation)
+  sup = sum(sq .* weights; dims=1) ./ buf.num_supervised
 
-  return (loss_pde, loss_bc, loss_sup)
+  return (pde, bc, sup)
 end
+
+"""
+    batched_power_series_losses(A, buf::BatchBuffers; variation=false) → (pde, bc, sup)
+
+The three loss components for a whole bin: the mean over its ODEs of
+`batched_power_series_columns`.
+"""
+batched_power_series_losses(A::AbstractMatrix, buf::BatchBuffers; variation=false) =
+  map(c -> sum(c) / buf.nb, batched_power_series_columns(A, buf; variation))
 
 # ===========================================================================
 # EIGENVALUE REPRESENTATION
@@ -826,12 +838,12 @@ function select_bin(buf::BatchEigBuffers, idx)
 end
 
 """
-    batched_eigenvalue_losses(O, buf::BatchEigBuffers) → (pde, bc, sup)
+    batched_eigenvalue_columns(O, buf::BatchEigBuffers) → (pde, bc, sup)
 
-The three loss components for a whole bin. `O` is the network output,
-`(4 × nb)` — rows are (μ, k, A, B).
+The three loss components of every ODE in the bin, each a `1 × nb` row. `O` is the
+network output, `(4 × nb)` — rows are (μ, k, A, B).
 """
-function batched_eigenvalue_losses(O::AbstractMatrix, buf::BatchEigBuffers)
+function batched_eigenvalue_columns(O::AbstractMatrix, buf::BatchEigBuffers)
   mu = view(O, 1:1, :)
   k = view(O, 2:2, :)
   A = view(O, 3:3, :)
@@ -859,15 +871,24 @@ function batched_eigenvalue_losses(O::AbstractMatrix, buf::BatchEigBuffers)
 
   resid = E .* ((mu .^ 2 .+ k .- tau .* mu .+ delta) .* v .+
                 (2 .* mu .- tau) .* vp)
-  loss_pde = sum(abs2, resid) / (buf.num_points * buf.nb)
+  pde = sum(abs2.(resid); dims=1) ./ buf.num_points
 
   # u(0) = A, u'(0) = μA + B — L2, matching the power-series BC term.
-  loss_bc = (sum(abs2, A .- a0) + sum(abs2, mu .* A .+ B .- a1)) / buf.nb
+  bc = abs2.(A .- a0) .+ abs2.(mu .* A .+ B .- a1)
 
-  loss_sup = sum(abs2, (E .* v) .- utrue) / (buf.num_points * buf.nb)
+  sup = sum(abs2.((E .* v) .- utrue); dims=1) ./ buf.num_points
 
-  return (loss_pde, loss_bc, loss_sup)
+  return (pde, bc, sup)
 end
+
+"""
+    batched_eigenvalue_losses(O, buf::BatchEigBuffers) → (pde, bc, sup)
+
+The three loss components for a whole bin: the mean over its ODEs of
+`batched_eigenvalue_columns`.
+"""
+batched_eigenvalue_losses(O::AbstractMatrix, buf::BatchEigBuffers) =
+  map(c -> sum(c) / buf.nb, batched_eigenvalue_columns(O, buf))
 
 """
     eig_reconstruct(out, buf) → u at the collocation points
@@ -905,8 +926,8 @@ end
 
 export generate_loss_supervised_variation
 export LossFunctionSettings, ODEBuffers, precompute_buffers, generate_loss_pde_value, generate_loss_bc_value, generate_loss_supervised_value, ode_residual, generate_u_approx
-export BatchBuffers, precompute_batch_buffers, batched_power_series_losses
-export BatchEigBuffers, precompute_batch_eig_buffers, batched_eigenvalue_losses
+export BatchBuffers, precompute_batch_buffers, batched_power_series_losses, batched_power_series_columns
+export BatchEigBuffers, precompute_batch_eig_buffers, batched_eigenvalue_losses, batched_eigenvalue_columns
 export select_bin, batched_reconstruct, true_solutions, relative_l2
 export EigBuffers, precompute_eig_buffers, generate_loss_pde_value_eig, generate_loss_bc_value_eig, generate_loss_supervised_value_eig, eig_reconstruct, eig_true_solution, tau_delta_from_alpha
 

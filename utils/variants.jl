@@ -56,6 +56,11 @@ if isdefined(parentmodule(@__MODULE__), :RunManagement)
 else
   include("run_management.jl")
 end
+if isdefined(parentmodule(@__MODULE__), :TrainingBroker)
+  import ..TrainingBroker
+else
+  include("training_broker.jl")
+end
 using CUDA
 using JSON
 using Dates
@@ -64,7 +69,7 @@ using Random
 export VariantSpec, VariantJob,
        build_jobs, run_staged_variants,
        device_names, generate_shared_dataset, write_manifest,
-       staged_specs, required_terms, auto_lanes
+       staged_specs, required_terms
 
 # ---------------------------------------------------------------------------
 # VariantSpec — declarative leaf of the variant tree
@@ -153,17 +158,6 @@ lower-degree variant reads a prefix of the same row.
 """
 required_terms(specs) = maximum(s.N for s in specs)
 
-"""
-    auto_lanes(n_jobs, n_devices) → Int
-
-How many jobs to run at once per device when the caller does not say. On a GPU,
-one per Julia thread, capped at the jobs a device will receive. On CPU, one.
-"""
-function auto_lanes(n_jobs::Integer, n_devices::Integer=length(device_names()))
-  CUDA.functional() || return 1
-  return max(1, min(Threads.nthreads(), cld(n_jobs, n_devices)))
-end
-
 # ---------------------------------------------------------------------------
 # VariantJob — resolved, ready-to-run
 # ---------------------------------------------------------------------------
@@ -200,7 +194,7 @@ function device_names()
     return String["CPU"]
   end
   n = CUDA.ndevices()
-  return [string("GPU ", i, " (", CUDA.name(CUDA.device(i - 1)), ")") for i in 0:(n - 1)]
+  return [string("GPU ", i, " (", CUDA.name(CUDA.CuDevice(i)), ")") for i in 0:(n - 1)]
 end
 
 # ---------------------------------------------------------------------------
@@ -273,82 +267,49 @@ end
 # ---------------------------------------------------------------------------
 
 """
-    run_staged_variants(jobs::Vector{VariantJob}; benchmark_dataset=nothing)
+    run_staged_variants(jobs; benchmark_dataset=nothing, run=nothing, lanes=1, max_batch=1)
 
-Spawn one worker task per job. Each worker:
+Train every job's variant and save it to `job.output_dir/model.checkpoint`. Every
+job binds `CUDA.device!(job.device_id - 1)` as its first CUDA action (per
+staged-gpu-runs.md II.1 rule 1; on CPU-only boxes the binding is a no-op).
 
-1. Binds `CUDA.device!(job.device_id - 1)` as its FIRST CUDA action (per
-   staged-gpu-runs.md II.1 rule 1; on CPU-only boxes the binding is a no-op).
-2. Builds its `PINNSettings` from the job spec + shared dataset.
-3. Calls `train_pinn` with a `progress_callback` that updates the GPUBoard
-   slot's iter + loss.
-4. Saves a checkpoint under `job.output_dir/model.checkpoint`.
-
-`lanes` is how many jobs train at once on each device (default 1). The board is
-created once with one row per device lane; updates are serialized by the
-board's lock. The function blocks until all jobs finish.
+`lanes` caps jobs running at once on each device; `lanes = 0` admits them while
+measured GPU and host memory have room (see `Resources.MemoryGate`), retrying a
+job that runs out of GPU memory. `max_batch` other than 1 stacks the networks of
+concurrently running jobs through a training broker (0: no limit per stack).
+The board shows one row per device: jobs running, jobs finished, latest job.
 """
 function run_staged_variants(jobs::AbstractVector{VariantJob};
                              benchmark_dataset::Union{Dict,Nothing}=nothing, run=nothing,
-                             lanes::Int=1)
-  lanes >= 1 || error("run_staged_variants: lanes must be at least 1, got $lanes")
+                             lanes::Int=1, max_batch::Int=1)
+  lanes >= 0 || error("run_staged_variants: lanes must be nonnegative, got $lanes")
+  max_batch >= 0 || error("run_staged_variants: max_batch must be nonnegative, got $max_batch")
   devs = device_names()
-  max_iter = isempty(jobs) ? 10000 : jobs[1].spec.maxiters
-  rows = lanes == 1 ? devs : [string(dev, " #", lane) for dev in devs for lane in 1:lanes]
-  board = TUI.GPUBoard(rows; max_iter=max_iter)
-
-  # Each running job borrows one board row of its device and returns it when done.
-  free_lanes = [Channel{Int}(lanes) for _ in devs]
-  for pool in free_lanes, lane in 1:lanes
-    put!(pool, lane)
-  end
-
-  return RunManagement.run_jobs(jobs; run=run, devices=length(devs), lanes=lanes) do job
+  gate = lanes == 0 ? RunManagement.Resources.MemoryGate() : RunManagement.Resources.LaneGate(length(devs), lanes)
+  board = TUI.JobBoard(devs, [count(j -> j.device_id == d, jobs) for d in eachindex(devs)])
+  run_all() = RunManagement.run_jobs(jobs; run=run, gate=gate,
+                                     reset=job -> rm(job.output_dir; recursive=true, force=true)) do job
     CUDA.functional() && CUDA.device!(job.device_id-1)
-    lane = take!(free_lanes[job.device_id])
+    TUI.job_started!(board, job.device_id, job.tag)
     try
-      _run_one_job!(board, job, benchmark_dataset; slot=(job.device_id - 1) * lanes + lane)
+      _run_one_job!(job)
     finally
-      put!(free_lanes[job.device_id], lane)
+      TUI.job_finished!(board, job.device_id, job.tag)
     end
   end
+  return max_batch == 1 ? run_all() : TrainingBroker.with_training_broker(run_all; max_batch)
 end
 
 # Worker body — kept private; called inside a task spawned by run_staged_variants.
-function _run_one_job!(board::TUI.GPUBoard, job::VariantJob,
-                       benchmark_dataset::Union{Dict,Nothing};
-                       slot::Int=job.device_id)
+function _run_one_job!(job::VariantJob)
   mkpath(job.output_dir)
-  TUI.update!(board, slot;
-              variant=job.tag,
-              max_iter=job.spec.maxiters,
-              iter=0, loss=Float32(NaN))
-
   settings = _build_settings(job)
-
-  # Progress callback: forward iter + loss to the board.
-  # The Optimization.jl callback receives (state, l); `state.iter` is the current
-  # iteration index.
-  progress_cb = function(state, l)
-    iter = Int(getfield(state, :iter))
-    TUI.update!(board, slot; iter=iter, loss=Float32(l))
-    return false
-  end
-
-  # Train — checkpointing off; per-job CSV is enough for staged runs.
-  p_trained, coeff_net, st, _run_id, _history = train_pinn(
-    settings, job.output_dir;
-    run_id=job.tag,
-    write_loss_csv=true,
-    snapshot_epoch_interval=0,
-    progress_callback=progress_cb,
-  )
-
-  # Save the final model. Representations come through metadata so the
-  # checkpoint loader can reconstruct u(x) for either rep.
+  result = TrainingBroker.train(settings, job.output_dir; run_id=job.tag)
+  result.status === :completed || throw(InterruptException())
+  # Representations come through metadata so the checkpoint loader can reconstruct u(x) for either.
   PINN.SafeTensorSnapshots.save_checkpoint(
     joinpath(job.output_dir, "model.checkpoint"),
-    p_trained, coeff_net, settings.seed;
+    result.parameters, result.model, settings.seed;
     representation=settings.representation,
     extra_metadata=Dict{String,Any}(
       "objective_components" => "pde + bc + supervised",
@@ -357,13 +318,7 @@ function _run_one_job!(board::TUI.GPUBoard, job::VariantJob,
       "coefficient_weighting" => String(settings.loss.coefficient_weighting),
     )
   )
-
-  # Final slot update: mark complete + final loss.
-  final_loss = isempty(_history) ? Float32(NaN) : Float32(_history[end].total)
-  TUI.update!(board, slot;
-              variant=string(job.tag, " ✓"),
-              iter=job.spec.maxiters,
-              loss=final_loss)
+  return result
 end
 
 function _build_settings(job::VariantJob)

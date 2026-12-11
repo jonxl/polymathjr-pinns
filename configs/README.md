@@ -43,16 +43,48 @@ STUDY_ITERATIONS=19000 nohup bash scripts/shared/run_generalization_study.sh > l
 STUDY_ITERATIONS=1000000 nohup bash scripts/shared/run_generalization_study.sh > launch.log 2>&1 < /dev/null &
 ```
 
-Run a degree sweep with `STUDY_DEGREES`, and several experiment jobs at once on each
-GPU with `STUDY_LANES`:
+Run a degree sweep with `STUDY_DEGREES`:
 
 ```bash
-STUDY_LANES=8 STUDY_DEGREES=20,25,30,35 nohup bash scripts/shared/run_generalization_study.sh > launch.log 2>&1 < /dev/null &
+STUDY_DEGREES=20,25,30,35 nohup bash scripts/shared/run_generalization_study.sh > launch.log 2>&1 < /dev/null &
 ```
 
 Every experiment is trained for both power-series weightings at each degree. Results for
 degree N are saved under `jobs/degree-N/`. One degree (`STUDY_DEGREES=35`) is the ordinary
 study at that degree, with the usual flat `jobs/` layout.
+
+**Filling the GPU.** Jobs start while measured GPU and host memory have room for one
+more (`utils/resources.jl`): the room one job needs is learned from the jobs already
+running, and a reserve (the larger of 1 GiB and 10 % of GPU memory, and of 2 GiB and 10 %
+of host memory) is always left free. A job that still runs out of GPU memory is cleared
+and retried when there is room.
+
+Each experiment asks for all of its networks at once, and networks that arrive together
+and share a representation, layer widths, inputs, collocation grid, degree and iteration
+count form one *stack*, trained in a single batched forward and backward pass
+(`utils/training_broker.jl`, `architectures/stacked_training.jl`). Each network keeps its
+own seed, data, coefficient weighting and loss weights and trains exactly as it would
+alone, up to floating-point rounding; `stack.json` in its folder records which networks
+shared its pass. A stack that does not fit on the GPU is halved and retried, and a network
+that diverges fails alone. Uniform and descending power series share stacks; eigenvalue
+networks form their own, so all three variants train at the same time. The staged runner
+(`scripts/staged_variants.jl`) works the same way.
+
+- `STUDY_MAX_BATCH` caps networks per stack (default 0, no cap); `1` trains each network
+  alone, one job at a time, as before.
+- `STUDY_LANES` caps jobs running at once (default 0: as memory allows).
+
+Compare stack limits on a new machine:
+
+```bash
+julia --project=. -t auto scripts/shared/throughput_benchmark.jl --max-batch 1,8,32,0
+```
+
+Measure how many networks one GPU pass can train (training only):
+
+```bash
+julia --project=. scripts/shared/stack_capacity.jl --sizes 1,16,64,128,256
+```
 
 The eigenvalue model has no series degree, so a sweep trains it once and compares every
 degree against that one model.
@@ -63,8 +95,7 @@ is `pde_weight` alone. Set `ic_weight = 0` in a preset to reproduce runs made be
 initial-condition term joined the objective.
 
 The report names the degree on every power-series column, and the
-command center gains a power-series degree selector. Each lane holds a full experiment job
-in memory, so raise `STUDY_LANES` gradually. The Julia flags are `--degrees` and `--lanes`.
+command center gains a power-series degree selector. The Julia flags are `--degrees`, `--max-batch` and `--lanes`.
 
 `scripts/staged_variants.jl` is a separate, smaller run: one model per variant on a shared
 dataset, without the generalization experiments.

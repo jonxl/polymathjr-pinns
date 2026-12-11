@@ -246,7 +246,22 @@ end
     push!(weightings, meta["coefficient_weighting"])
   end
   @test weightings == ["uniform", "descending"]
-  @test_throws ErrorException run_staged_variants(jobs; lanes=0)
+  @test_throws ErrorException run_staged_variants(jobs; lanes=-1)
+end
+
+@testset "staged runner: stacked, admitted by memory" begin
+  tmp = mktempdir()
+  specs = staged_specs(degrees=(5,), neuron_count=4, maxiters=20)   # uniform, descending and eigenvalue
+  dataset = generate_shared_dataset(n_per_region=5, num_terms=required_terms(specs), seed=7)
+  jobs = build_jobs(specs, dataset, tmp; n_devices=1)
+  withenv("JULIA_TUI_OFF" => "1", "CI" => "1") do
+    run_staged_variants(jobs; lanes=0, max_batch=0)
+  end
+  for job in jobs
+    @test isfile(joinpath(job.output_dir, "model.checkpoint"))
+    stack = JSON.parsefile(joinpath(job.output_dir, "stack.json"))
+    @test job.tag in stack["members"] && stack["networks"] == length(stack["members"])
+  end
 end
 
 @info "============================================"

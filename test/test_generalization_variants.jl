@@ -169,7 +169,7 @@ end
   withenv("JULIA_TUI_OFF" => "1", "CI" => "1") do
     run_generalization_variants(jobs; lanes=2)
   end
-  @test_throws ErrorException run_generalization_variants(jobs; lanes=0)
+  @test_throws ErrorException run_generalization_variants(jobs; lanes=-1)
 
   # Both jobs should have produced their own panelset.json
   @test isfile(joinpath(tmp, "gen-showcase-power_series", "panelset.json"))

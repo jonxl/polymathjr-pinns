@@ -1,6 +1,7 @@
 "Shared module entry point; legacy scripts may still include individual modules."
 module PINNStudies
 include("../utils/experiment_config.jl")
+include("../utils/resources.jl")
 include("../utils/run_management.jl")
 include("../utils/helper_funcs.jl")
 include("../utils/gpu_utils.jl")
@@ -9,6 +10,7 @@ include("../utils/loss_functions.jl")
 include("../utils/safetensors_utils.jl")
 include("../utils/training_events.jl")
 include("../architectures/PINN.jl")
+include("../utils/training_broker.jl")
 include("../utils/plugboard.jl")
 include("../viz/PanelSpec.jl")
 include("../utils/tui.jl")

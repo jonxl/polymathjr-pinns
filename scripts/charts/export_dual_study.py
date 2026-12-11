@@ -302,17 +302,36 @@ def values(panel):
     return np.concatenate([np.asarray(s[key], dtype=float) for s in data["series"]])
 
 
-RELATIVE_CONTOURS = 5
+CONTOUR_STEPS = (1, 2, 5)  # decades, plus 2× and 5× each decade as thinner lines
+MAX_CONTOURS = 18
 FAILED_POINT_CAP = 1e6  # Matches plot_nonfinite_cap in saved geometry panels.
 
 
-def relative_levels(z, log_color):
-    """Evenly spaced levels across one surface's own range, ignoring failed points."""
-    cap = np.log10(FAILED_POINT_CAP) if log_color else FAILED_POINT_CAP
-    finite = z[np.isfinite(z) & (z < cap)]
+def is_decade(value):
+    return np.isclose(np.log10(value), round(np.log10(value)))
+
+
+def fixed_levels(surfaces, log_color, skip=()):
+    """Fixed error levels shared by every panel of one figure.
+
+    The levels are 1, 2 and 5 × 10^k. Those inside the figure's shared error range are
+    drawn; if more than MAX_CONTOURS qualify, only whole decades are kept, then every other
+    decade. Failed points and values in `skip` (the thick tolerance lines) are left out.
+    Returns raw error values, ascending.
+    """
+    raw = np.concatenate([np.ravel(10.0**z if log_color else z) for z in surfaces])
+    finite = raw[np.isfinite(raw) & (raw > 0) & (raw < FAILED_POINT_CAP)]
     if finite.size == 0 or finite.min() == finite.max():
         return []
-    return np.linspace(finite.min(), finite.max(), RELATIVE_CONTOURS+2)[1:-1]
+    lo, hi = float(finite.min()), float(finite.max())
+    decades = range(int(np.floor(np.log10(lo))), int(np.ceil(np.log10(hi))) + 1)
+    ladder = [(step, k) for k in decades for step in CONTOUR_STEPS if lo < step * 10.0**k < hi]
+    if len(ladder) > MAX_CONTOURS:
+        ladder = [(step, k) for step, k in ladder if step == 1]
+    while len(ladder) > MAX_CONTOURS:
+        ladder = ladder[::2]
+    values = [float(f"{step}e{k}") for step, k in ladder]
+    return [v for v in values if not any(np.isclose(v, t) for t in skip)]
 
 
 def is_training_diagnostic(panel):
@@ -338,6 +357,10 @@ def render_pair(pair, destination, labels=LABELS):
     if lo == hi:
         lo, hi = (lo / 2, hi * 2) if lo > 0 else (-.5, .5)
     is_area = pair[0]["id"] in ("genradius_areas", "geometry-areas", "outside-patch-area")
+    # One set of contour levels for the whole figure, so equal lines mean equal error in every panel.
+    heatmaps = [p for p in pair if p["kind"] == "heatmap" and p.get("opts", {}).get("contour_levels")]
+    fixed = fixed_levels([values(p) for p in heatmaps], heatmaps[0]["opts"].get("log_color"),
+                         skip=heatmaps[0]["opts"]["contour_levels"]) if heatmaps else []
     use_log = pair[0].get("opts", {}).get("log_y") and len(finite) > 0 and not is_area
     for ax, panel, label in zip(axes, pair, labels):
         data, opts, kind = panel["data"], panel.get("opts", {}), panel["kind"]
@@ -361,10 +384,16 @@ def render_pair(pair, destination, labels=LABELS):
                 t = np.linspace(min(xs), max(xs), 400)
                 ax.plot(t, t*t/4, color="black", linewidth=.8, linestyle="--", label="Δ = τ²/4")
                 ax.set_ylim(min(ys), max(ys))
-                levels = relative_levels(z, opts.get("log_color")) if opts.get("contour_levels") else []
-                if len(levels):
-                    contours = ax.contour(xs, ys, z, levels=levels, colors="white", linewidths=.5, linestyles="solid", alpha=.7)
-                    ax.clabel(contours, fmt=lambda c: f"{10**c if opts.get('log_color') else c:.3g}", fontsize=7)
+                if fixed and opts.get("contour_levels"):
+                    # Decades are the main lines; 2× and 5× steps are thinner and fainter.
+                    for decade in (True, False):
+                        chosen = [v for v in fixed if is_decade(v) == decade]
+                        if not chosen:
+                            continue
+                        drawn = [np.log10(v) if opts.get("log_color") else v for v in chosen]
+                        contours = ax.contour(xs, ys, z, levels=drawn, colors="white", linestyles="solid",
+                                              linewidths=.8 if decade else .4, alpha=.85 if decade else .55)
+                        ax.clabel(contours, fmt={c: f"{v:g}" for c, v in zip(drawn, chosen)}, fontsize=7 if decade else 5.5)
                 for level in opts.get("contour_levels") or []:
                     c = np.log10(max(level, opts.get("floor_val", 1e-20))) if opts.get("log_color") else level
                     if np.nanmin(z) < c < np.nanmax(z):
@@ -440,7 +469,7 @@ def render_pair(pair, destination, labels=LABELS):
 def caption(panel):
     note = ""
     if panel["kind"] == "heatmap" and panel.get("opts", {}).get("contour_levels"):
-        note = " Thin lines step evenly across each panel's own error range, so compare panels by their labels."
+        note = " White lines mark fixed error levels, the same in every panel: decades (0.01, 0.001, …) as the main lines, 2× and 5× each decade as fainter ones. Where the error stops falling, the lines stop. The thick line is the tolerance."
     if panel.get("opts", {}).get("caption"):
         return panel["opts"]["caption"]+note
     identity = panel["id"]

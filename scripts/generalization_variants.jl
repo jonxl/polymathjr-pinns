@@ -75,9 +75,13 @@ function parse_commandline()
       arg_type = String
       default = nothing
     "--lanes"
-      help = "Experiment jobs run at once per device"
+      help = "Most experiment jobs at once per device; 0 starts jobs while GPU and host memory have room when stacking, one at a time otherwise"
       arg_type = Int
-      default = 1
+      default = 0
+    "--max-batch"
+      help = "Most networks trained together in one GPU stack; 0 for no limit, 1 to train each network alone"
+      arg_type = Int
+      default = 0
     "--dry-run"
       help = "Print all planned jobs without training or writing results"
       action = :store_true
@@ -108,21 +112,12 @@ sweep = length(degrees) > 1
 # sets how many coefficients its stored equations carry and never enters its training.
 reference_degree = base_config["model"]["degree"]
 sweep || (base_config["model"]["degree"] = only(degrees))
-parsed["lanes"] >= 1 || error("lanes must be a positive integer")
-parsed["lanes"] <= Threads.nthreads() || @warn "More lanes than Julia threads; jobs will share threads" lanes=parsed["lanes"] threads=Threads.nthreads()
+parsed["lanes"] >= 0 && parsed["max-batch"] >= 0 || error("--lanes and --max-batch must be nonnegative")
+stacking = parsed["max-batch"] != 1
 if parsed["n-per-region"] === nothing && base_config["data"]["n_per_region"] > 0
     parsed["n-per-region"] = base_config["data"]["n_per_region"]
 end
-function job_config(rep, experiment, degree)
-    c=deepcopy(base_config)
-    c["model"]["degree"]=degree
-    c["model"]["representation"]=String(ExperimentConfiguration.canonical_representation(rep))
-    c["objective"]["coefficient_weighting"]=String(ExperimentConfiguration.coefficient_weighting(rep))
-    if experiment in GeneralizationVariants.GEOMETRY_EXPERIMENTS || rep === :eigenvalue
-        c["model"]["input_encoding"]="trace_determinant"
-    end
-    return c
-end
+job_config(rep, experiment, degree) = GeneralizationVariants.job_config(base_config, rep, experiment, degree)
 
 # ---- Parse reps / experiments ----
 function parse_reps(s::AbstractString)
@@ -187,7 +182,7 @@ specs = [GeneralizationSpec(exp,rep;
     Ng=something(parsed["Ng"], exp in GeneralizationVariants.GEOMETRY_EXPERIMENTS ?
       GeneralizationVariants.GeometryExperiments.GeneralizationGeometry.jeet_controls(exp).ng : 31),
     n_per_region=parsed["n-per-region"], maxiters=parsed["maxiters"],config=job_config(rep,exp,degree),group=group)
-    for (rep,degree,group) in plan for exp in experiments]
+    for exp in experiments for (rep,degree,group) in plan]  # all variants of one experiment are queued together
 
 # Resolve experiment-dependent defaults before persisting or displaying the configuration.
 for spec in specs
@@ -195,6 +190,9 @@ for spec in specs
 end
 
 # ---- Build jobs + run ----
+# When stacking, jobs start as memory allows so their networks can meet in the broker.
+lanes = parsed["lanes"] > 0 ? parsed["lanes"] : stacking ? 0 : 1
+
 if parsed["dry-run"]
   for spec in specs
     println(spec.name, " / ", spec.representation, " / weighting=", spec.coefficient_weighting, " / iterations=", spec.maxiters,
@@ -202,7 +200,8 @@ if parsed["dry-run"]
             spec.representation === :eigenvalue ? "" : string(" / degree=", spec.config["model"]["degree"]))
   end
   println("Total experiment/variant jobs: ", length(specs))
-  println("Power-series degrees: ", join(degrees, ","), "; jobs at once per device: ", parsed["lanes"])
+  println("Power-series degrees: ", join(degrees, ","), "; jobs at once per device: ", lanes == 0 ? "as memory allows" : lanes,
+          "; networks per GPU stack: ", stacking ? (parsed["max-batch"] == 0 ? "no limit" : parsed["max-batch"]) : "1 (no stacking)")
   sweep && :eigenvalue in reps && println("Eigenvalue model: trained once; it has no series degree")
   exit(0)
 end
@@ -216,7 +215,7 @@ println("Report directory: ",joinpath(run.root,"report"))
 failed=false
 RunManagement.with_run_logging(run) do
   try
-    run_generalization_variants(jobs; run=run, lanes=parsed["lanes"])
+    run_generalization_variants(jobs; run=run, lanes=lanes, max_batch=parsed["max-batch"])
   catch e
     global failed = true
     @error "Run did not complete successfully" exception=(e, catch_backtrace())

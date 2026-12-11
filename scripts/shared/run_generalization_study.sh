@@ -13,7 +13,7 @@ if [[ -n "$iterations" ]]; then
 elif [[ -z "${STUDY_CONFIG:-}" ]]; then
   args+=(--maxiters 10000)
 fi
-for setting in 'STUDY_LANES:--lanes:^[1-9][0-9]*$' 'STUDY_DEGREES:--degrees:^[1-9][0-9]*(,[1-9][0-9]*)*$'; do
+for setting in 'STUDY_LANES:--lanes:^[1-9][0-9]*$' 'STUDY_DEGREES:--degrees:^[1-9][0-9]*(,[1-9][0-9]*)*$' 'STUDY_MAX_BATCH:--max-batch:^[0-9]+$'; do
   IFS=: read -r name flag pattern <<< "$setting"
   value="${!name:-}"
   [[ -n "$value" ]] || continue

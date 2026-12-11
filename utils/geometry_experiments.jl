@@ -164,12 +164,15 @@ function run_geometry(cfg::ExperimentConfig,name::Symbol; output_root="results/g
     mkpath(dir)
     write_json(joinpath(dir,"design.json"),spec)
     results=Dict{String,Any}()
-    for c in spec.cases
+    # Every case's network is requested at once, so a training broker can stack them.
+    trained=Experiments.TrainingBroker.train_together(spec.cases) do c
         @info "Geometry training" experiment=name case=c.label representation=cfg.representation
         dataset=Experiments.Plugboard.generate_grid_dataset(
             first.(c.points),last.(c.points),cfg.N)
         length(dataset)==length(c.points) || error("Plugboard collapsed duplicate equations in $(c.label)")
-        r=Experiments.train_one(cfg,dataset,c.label;output_root=dir,input_encoding=:trace_determinant)
+        Experiments.train_one(cfg,dataset,c.label;output_root=dir,input_encoding=:trace_determinant)
+    end
+    for (c,r) in zip(spec.cases,trained)
         model=device_model(r)
         probes=evaluate_design(model,spec;batch_size,nx)
         train_score=score(model,c.points;batch_size,nx)

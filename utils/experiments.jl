@@ -39,6 +39,12 @@ else
 end
 using .PINN
 
+if isdefined(parentmodule(@__MODULE__), :TrainingBroker)
+  import ..TrainingBroker
+else
+  include("training_broker.jl")
+end
+
 if isdefined(parentmodule(@__MODULE__), :Plugboard)
   import ..Plugboard
 else
@@ -213,12 +219,16 @@ function train_one(cfg::ExperimentConfig, dataset::Dict, tag::String;
       extra_metadata=Dict{String,Any}("experiment_tag" => tag, "input_encoding" => String(settings.input_encoding)))
     @warn "Saved interrupted checkpoint" path iteration
   end
-  checkpoint_callback = cfg.checkpoint_interval > 0 ? save_intermediate : nothing
-  result = train_pinn(settings, dir; run_id=tag,
-                                write_loss_csv=true,
-                                on_milestone=checkpoint_callback,
-                                on_interrupt=save_interrupted,
-                                snapshot_epoch_interval=cfg.checkpoint_interval, batch_size=cfg.batch_size, metrics_interval=cfg.metrics_interval)
+  # Without intermediate checkpoints or mini-batches a network can share a GPU stack
+  # with others (see utils/training_broker.jl); the result is the same either way.
+  result = if cfg.checkpoint_interval == 0 && cfg.batch_size == 0
+    TrainingBroker.train(settings, dir; run_id=tag, metrics_interval=cfg.metrics_interval, on_interrupt=save_interrupted)
+  else
+    train_pinn(settings, dir; run_id=tag, write_loss_csv=true,
+               on_milestone=cfg.checkpoint_interval > 0 ? save_intermediate : nothing,
+               on_interrupt=save_interrupted, snapshot_epoch_interval=cfg.checkpoint_interval,
+               batch_size=cfg.batch_size, metrics_interval=cfg.metrics_interval)
+  end
   result.status === :completed || throw(InterruptException())
   p, net, st, _, _ = result
   PINN.SafeTensorSnapshots.save_checkpoint(joinpath(dir, "model.checkpoint"), p, net, settings.seed;
@@ -338,10 +348,13 @@ function run_sweep(cfg::ExperimentConfig, dataset::Dict, param::Symbol,
     all(length(v) >= maximum(values)+1 for v in Base.values(dataset)) || error("Degree sweep requires target coefficients through the largest requested N")
   end
   relerrs = Float64[]; pdes = Float64[]; bcs = Float64[]; sups = Float64[]; truncations=Float64[]
-  for (i, v) in enumerate(values)
+  trained = TrainingBroker.train_together(collect(enumerate(values))) do (i, v)
     kw = param === :neuron_count ? (neuron_count=v, N=nothing) : (neuron_count=nothing, N=v)
-    r = train_one(cfg, dataset, "$(name)-$(cfg.representation)-$(param)$(v)";
-                  seed_offset=i, kw..., output_root=output_root)
+    train_one(cfg, dataset, "$(name)-$(cfg.representation)-$(param)$(v)";
+              seed_offset=i, kw..., output_root=output_root)
+  end
+  for (i, v) in enumerate(values)
+    r = trained[i]
     m = evaluate_on(r.p, r.net, r.st, r.settings, dataset)
     push!(relerrs, m.relerr); push!(pdes, m.pde); push!(bcs, m.bc); push!(sups, m.sup)
     if m.truncation_error === nothing
@@ -404,11 +417,14 @@ function run_transfer(cfg::ExperimentConfig, train_regions::Vector{Symbol},
   M_rel = zeros(nr, nc); M_pde = zeros(nr, nc)
   M_bc = zeros(nr, nc);  M_sup = zeros(nr, nc)
 
-  for (i, treg) in enumerate(train_regions)
+  trained = TrainingBroker.train_together(collect(enumerate(train_regions))) do (i, treg)
     train_set = generate_region_dataset(treg, cfg.n_per_region, cfg.N;
                                         rng=MersenneTwister(rng_seed + i))
-    r = train_one(cfg, train_set, "$(name)-$(cfg.representation)-train_$(treg)";
-                  seed_offset=i, output_root=output_root)
+    train_one(cfg, train_set, "$(name)-$(cfg.representation)-train_$(treg)";
+              seed_offset=i, output_root=output_root)
+  end
+  for (i, treg) in enumerate(train_regions)
+    r = trained[i]
     for (j, tereg) in enumerate(test_regions)
       m = evaluate_on(r.p, r.net, r.st, r.settings, test_sets[tereg])
       M_rel[i, j] = m.relerr; M_pde[i, j] = m.pde
@@ -481,10 +497,13 @@ function run_extrapolate(cfg::ExperimentConfig, regions::Vector{Symbol},
 
   # Train one model per region, evaluate on its own shells
   curves = Dict{Symbol,Vector{Float32}}()
-  for reg in regions
+  trained = TrainingBroker.train_together(regions) do reg
     train_set = generate_region_dataset(reg, cfg.n_per_region, cfg.N; rng=MersenneTwister(rng_seed + findfirst(==(reg), regions)))
-    r = train_one(cfg, train_set, "$(name)-$(cfg.representation)-$(reg)";
-                  seed_offset=findfirst(==(reg), regions), output_root=output_root)
+    train_one(cfg, train_set, "$(name)-$(cfg.representation)-$(reg)";
+              seed_offset=findfirst(==(reg), regions), output_root=output_root)
+  end
+  for (k, reg) in enumerate(regions)
+    r = trained[k]
     errs = Float32[]
     for R in 1:Rmax
       m = evaluate_on(r.p, r.net, r.st, r.settings, shell_sets[(reg, R)])
@@ -535,10 +554,13 @@ function run_cross_region_range(cfg::ExperimentConfig,
   end
 
   panels = Panel[]
-  for (i, treg) in enumerate(train_regions)
+  trained = TrainingBroker.train_together(collect(enumerate(train_regions))) do (i, treg)
     train_set = generate_region_dataset(treg, cfg.n_per_region, cfg.N; rng=MersenneTwister(rng_seed + i))
-    r = train_one(cfg, train_set, "$(name)-$(cfg.representation)-train_$(treg)";
-                  seed_offset=i, output_root=output_root)
+    train_one(cfg, train_set, "$(name)-$(cfg.representation)-train_$(treg)";
+              seed_offset=i, output_root=output_root)
+  end
+  for (i, treg) in enumerate(train_regions)
+    r = trained[i]
     series = []
     styles = String[]
     for tereg in test_regions
@@ -734,11 +756,14 @@ function run_gen_radius(cfg::ExperimentConfig, name::String;
     t_axis = range(-Lmap, Lmap, length=Ng)
     d_axis = range(-Lmap, Lmap, length=Ng)
 
-    for (i, reg) in enumerate(regions)
+    trained = TrainingBroker.train_together(collect(enumerate(regions))) do (i, reg)
       train_set = generate_region_dataset(reg, cfg.n_per_region, cfg.N;
                                           rng=MersenneTwister(rng_seed + i))
-      rr = train_one(cfg, train_set, "$(name)-$(cfg.representation)-family_$(reg)";
-                     seed_offset=i, output_root=output_root)
+      train_one(cfg, train_set, "$(name)-$(cfg.representation)-family_$(reg)";
+                seed_offset=i, output_root=output_root)
+    end
+    for (i, reg) in enumerate(regions)
+      rr = trained[i]
 
       # Build grid evaluation for this region
       grid_ts = Float32[]; grid_ds = Float32[]

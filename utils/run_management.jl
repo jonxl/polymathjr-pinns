@@ -1,5 +1,11 @@
 module RunManagement
 using Dates, UUIDs, JSON, TOML, Logging, SHA
+if isdefined(parentmodule(@__MODULE__), :Resources)
+    import ..Resources
+else
+    include("resources.jl")
+end
+using .Resources: LaneGate, acquire!, release!, retry!
 export RunContext, create_run, job_status!, finish_run!, run_jobs, with_run_logging, new_run_directory, attach_run
 mutable struct RunContext
     root::String
@@ -82,30 +88,46 @@ end
 """
 Run independent jobs to completion; report aggregate failure only after all workers finish.
 
-At most `lanes` jobs run at once on each device (default 1). The rest wait for a free lane.
-`id` names a job in the run manifest; it defaults to the job's output folder name and must be
-unique within the run.
+A job starts when `gate` admits it (see utils/resources.jl): by default at most `lanes`
+jobs at once on each device. When a job fails and the gate says it may run again (a
+`MemoryGate` does so after running out of GPU memory), `reset(job)` clears its partial
+output and it is retried, up to `attempts` runs in all. `id` names a job in the run
+manifest; it defaults to the job's output folder name and must be unique within the run.
 """
-function run_jobs(worker, jobs; run=nothing, devices=1, lanes=1, id=job->basename(job.output_dir))
-    lanes >= 1 || error("lanes must be at least 1, got $lanes")
+function run_jobs(worker, jobs; run=nothing, devices=1, lanes=1, gate=LaneGate(devices, lanes),
+                  id=job->basename(job.output_dir), reset=job->nothing, attempts::Int=3)
+    attempts >= 1 || error("attempts must be at least 1, got $attempts")
     allunique(id(job) for job in jobs) || error("Job ids must be unique within a run")
-    slots=[Base.Semaphore(lanes) for _ in 1:devices]
     outcomes=fill(:pending,length(jobs))
     for job in jobs
         run === nothing || job_status!(run,id(job),:pending)
     end
     tasks=map(collect(enumerate(jobs))) do (i,job)
-        Threads.@spawn Base.acquire(slots[job.device_id]) do
+        Threads.@spawn begin
             name=id(job)
-            run === nothing || job_status!(run,name,:running)
-            try
-                worker(job)
-                outcomes[i]=:completed
-                run === nothing || job_status!(run,name,:completed)
-            catch e
-                outcomes[i]=e isa InterruptException ? :interrupted : :failed
-                @error "Job failed" job=name exception=(e,catch_backtrace())
-                run === nothing || job_status!(run,name,outcomes[i];error=sprint(showerror,e))
+            for attempt in 1:attempts
+                acquire!(gate,job)
+                run === nothing || job_status!(run,name,:running)
+                failure=try
+                    worker(job); nothing
+                catch e
+                    e
+                end
+                release!(gate,job)
+                if failure === nothing
+                    outcomes[i]=:completed
+                    run === nothing || job_status!(run,name,:completed)
+                elseif attempt < attempts && !(failure isa InterruptException) && retry!(gate,job,failure)
+                    @warn "Job ran out of GPU memory; retrying when there is room" job=name attempt
+                    reset(job)
+                    run === nothing || job_status!(run,name,:pending)
+                    continue
+                else
+                    outcomes[i]=failure isa InterruptException ? :interrupted : :failed
+                    @error "Job failed" job=name exception=failure
+                    run === nothing || job_status!(run,name,outcomes[i];error=sprint(showerror,failure))
+                end
+                break
             end
         end
     end

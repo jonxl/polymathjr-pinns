@@ -8,7 +8,8 @@
 #     --specs power_series,eigenvalue        which representations to stage
 #     --degrees 20,25,30,35                   power-series degrees N
 #     --weightings uniform,descending         power-series coefficient weightings
-#     --lanes 0                               jobs at once per device (0 = automatic)
+#     --lanes 0                               most jobs at once per device (0: as memory allows)
+#     --max-batch 0                           most networks per GPU stack (0: no limit; 1: no stacking)
 #     --neurons 64                            hidden width
 #     --maxiters 3000                         Adam iterations per variant
 #     --n-per-region 200                       ODEs per region in shared dataset
@@ -22,8 +23,8 @@
 # One dataset is generated for the whole run, carrying coefficients through the
 # largest degree; each variant supervises a prefix of the same rows.
 #
-# Jobs are assigned to devices round-robin, and each device trains `--lanes`
-# of them at once. Launch with enough Julia threads (-t auto) to cover the lanes.
+# Jobs are assigned to devices round-robin. They start while GPU and host memory
+# have room, and the networks of running jobs are stacked into shared GPU passes.
 # =============================================================================
 
 using ArgParse
@@ -55,7 +56,11 @@ function parse_commandline()
       arg_type = String
       default = "uniform,descending"
     "--lanes"
-      help = "Jobs trained at once per device; 0 picks one per Julia thread on GPU, one on CPU"
+      help = "Most jobs at once per device; 0 starts jobs while GPU and host memory have room"
+      arg_type = Int
+      default = 0
+    "--max-batch"
+      help = "Most networks trained together in one GPU stack; 0 for no limit, 1 to train each alone"
       arg_type = Int
       default = 0
     "--neurons"
@@ -94,9 +99,8 @@ specs = staged_specs(
     neuron_count=parsed["neurons"], maxiters=parsed["maxiters"])
 num_terms = required_terms(specs)
 
-parsed["lanes"] >= 0 || error("--lanes must be 0 (automatic) or a positive integer")
-lanes = parsed["lanes"] == 0 ? auto_lanes(length(specs)) : parsed["lanes"]
-lanes <= Threads.nthreads() || @warn "More lanes than Julia threads; jobs will share threads" lanes threads=Threads.nthreads()
+parsed["lanes"] >= 0 && parsed["max-batch"] >= 0 || error("--lanes and --max-batch must be nonnegative")
+lanes = parsed["lanes"]
 
 @info "Staged variant run" variants=[s.name for s in specs] num_terms=num_terms lanes=lanes threads=Threads.nthreads() output_root=parsed["output-root"] n_devices=length(device_names())
 
@@ -121,7 +125,7 @@ write_manifest(manifest_path, jobs, Dict(
 
 # ---- Run ----
 RunManagement.with_run_logging(run_context) do
-    run_staged_variants(jobs; run=run_context, lanes=lanes)
+    run_staged_variants(jobs; run=run_context, lanes=lanes, max_batch=parsed["max-batch"])
 end
 
 @info "Staged variant run complete" output_root=parsed["output-root"] manifest=manifest_path

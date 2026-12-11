@@ -17,7 +17,7 @@ class LauncherTests(unittest.TestCase):
             env = dict(os.environ, JULIA_BIN=str(mock))
             env.pop("STUDY_CONFIG", None)
             env.pop("STUDY_ITERATIONS", None)
-            for name in ("STUDY_LANES", "STUDY_DEGREES"):
+            for name in ("STUDY_LANES", "STUDY_DEGREES", "STUDY_MAX_BATCH"):
                 env.pop(name, None)
             env.update(extra_env or {})
             if iterations is not None:
@@ -50,7 +50,11 @@ class LauncherTests(unittest.TestCase):
         args = self.launch("run_generalization_study.sh", extra_env={"STUDY_LANES": "8", "STUDY_DEGREES": "20,25,30,35"})
         self.assertEqual(args[args.index("--lanes")+1], "8")
         self.assertEqual(args[args.index("--degrees")+1], "20,25,30,35")
-        for bad in ({"STUDY_LANES": "0"}, {"STUDY_DEGREES": "20,many"}, {"STUDY_DEGREES": "20,"}):
+        self.assertNotIn("--max-batch", args)
+        for value in ("0", "1", "64"):
+            args = self.launch("run_generalization_study.sh", extra_env={"STUDY_MAX_BATCH": value})
+            self.assertEqual(args[args.index("--max-batch")+1], value)
+        for bad in ({"STUDY_LANES": "0"}, {"STUDY_DEGREES": "20,many"}, {"STUDY_DEGREES": "20,"}, {"STUDY_MAX_BATCH": "-1"}, {"STUDY_MAX_BATCH": "all"}):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.launch("run_generalization_study.sh", extra_env=bad)
 

@@ -237,7 +237,7 @@ function initialize_network(settings::PINNSettings; use_gpu::Bool=false)
   # Layer widths come from the representation; the hidden trunk is shared.
   in_width, out_width = io_dims(settings)
 
-  activation = settings.model.activation === :sigmoid ? Lux.σ : settings.model.activation === :tanh ? tanh : Lux.relu
+  activation = network_activation(settings)
   widths = [in_width; settings.model.hidden_widths; out_width]
   coeff_net = Lux.Chain((Lux.Dense(widths[i], widths[i+1], i == length(widths)-1 ? identity : activation)
                          for i in 1:length(widths)-1)... )
@@ -796,10 +796,13 @@ function evaluate_solution(settings::PINNSettings, p_trained, coeff_net, st, ben
   return loss, all_results
 end
 
+include("stacked_training.jl")
+
 # ---------------------------------------------------------------------------
 # Step 10: Export Functions
 # ---------------------------------------------------------------------------
 
 export PINNSettings, EpochBatchIterator, train_pinn, global_loss, global_loss_batched, evaluate_solution, initialize_network, io_dims, objective_weights
+export train_stacked, stack_key
 
 end

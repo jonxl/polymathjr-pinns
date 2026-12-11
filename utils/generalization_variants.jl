@@ -192,6 +192,24 @@ function build_gen_jobs(specs::AbstractVector{GeneralizationSpec},
   return jobs
 end
 
+"""
+    job_config(base_config, variant, experiment, degree) → Dict
+
+One job's resolved configuration: the base preset with this variant's representation and
+coefficient weighting, the power-series degree, and trace–determinant inputs wherever the
+experiment or the representation needs them.
+"""
+function job_config(base_config, variant::Symbol, experiment::Symbol, degree::Integer)
+  c = deepcopy(base_config)
+  c["model"]["degree"] = degree
+  c["model"]["representation"] = String(Experiments.PINN.canonical_representation(variant))
+  c["objective"]["coefficient_weighting"] = String(Experiments.PINN.coefficient_weighting(variant))
+  if experiment in GEOMETRY_EXPERIMENTS || variant === :eigenvalue
+    c["model"]["input_encoding"] = "trace_determinant"
+  end
+  return c
+end
+
 "Manifest id of a job: its folder name, prefixed by the spec's group when it has one."
 gen_job_id(job::GenJob) = isempty(job.spec.group) ? basename(job.output_dir) :
                           string(job.spec.group, "/", basename(job.output_dir))
@@ -210,48 +228,53 @@ end
 # ---------------------------------------------------------------------------
 
 """
-    run_generalization_variants(jobs::Vector{GenJob})
+    run_generalization_variants(jobs; run=nothing, lanes=1, max_batch=1)
 
-Spawn one worker task per job. Each worker:
+Run every job; each trains its experiment's networks and saves its PanelSet to
+`job.output_dir/panelset.json`. Every job binds `CUDA.device!(job.device_id - 1)`
+as its first CUDA action (per staged-gpu-runs.md II.1 rule 1).
 
-1. Binds `CUDA.device!(job.device_id - 1)` as its FIRST CUDA action
-   (per staged-gpu-runs.md II.1 rule 1).
-2. Builds an `ExperimentConfig` for the spec's representation.
-3. Dispatches on `spec.name` to the matching `Experiments.run_*` function.
-4. Saves the resulting PanelSet to `job.output_dir/panelset.json`.
-5. Updates the GPUBoard slot for its device.
+`lanes` caps jobs running at once on each device. `lanes = 0` admits jobs
+dynamically instead: a job starts while measured GPU and host memory have room for
+one more (see `Resources.MemoryGate`), and a job that runs out of GPU memory is
+cleared and retried once there is room.
 
-`lanes` is how many jobs run at once on each device (default 1). The board is
-created once with one row per device lane; updates are serialized by the
-board's lock. The function blocks until all jobs finish.
+`max_batch` other than 1 trains through a training broker: networks requested at
+the same time by the running jobs are stacked and trained together, at most
+`max_batch` per stack (0: no limit).
+
+The board shows one row per device: jobs running, jobs finished, latest job.
+The function blocks until all jobs finish.
 """
-function run_generalization_variants(jobs::AbstractVector{GenJob}; run=nothing, lanes::Int=1)
-  lanes >= 1 || error("run_generalization_variants: lanes must be at least 1, got $lanes")
-  devs = String[]
-  if CUDA.functional()
-    n = CUDA.ndevices()
-    devs = [string("GPU ", i, " (", CUDA.name(CUDA.CuDevice(i)), ")") for i in 0:(n - 1)]
-  else
-    push!(devs, "CPU")
-  end
+function run_generalization_variants(jobs::AbstractVector{GenJob}; run=nothing, lanes::Int=1, max_batch::Int=1)
+  lanes >= 0 || error("run_generalization_variants: lanes must be nonnegative, got $lanes")
+  max_batch >= 0 || error("run_generalization_variants: max_batch must be nonnegative, got $max_batch")
+  devs = CUDA.functional() ? [string("GPU ", i, " (", CUDA.name(CUDA.CuDevice(i)), ")") for i in 0:(CUDA.ndevices() - 1)] : ["CPU"]
+  gate = lanes == 0 ? RunManagement.Resources.MemoryGate() : RunManagement.Resources.LaneGate(length(devs), lanes)
+  board = TUI.JobBoard(devs, [count(j -> j.device_id == d, jobs) for d in eachindex(devs)])
 
-  rows = lanes == 1 ? devs : [string(dev, " #", lane) for dev in devs for lane in 1:lanes]
-  board = TUI.GPUBoard(rows)
-
-  # Each running job borrows one board row of its device and returns it when done.
-  free_lanes = [Channel{Int}(lanes) for _ in devs]
-  for pool in free_lanes, lane in 1:lanes
-    put!(pool, lane)
-  end
-
-  return RunManagement.run_jobs(jobs; run=run, devices=length(devs), lanes=lanes, id=gen_job_id) do job
+  run_all() = RunManagement.run_jobs(jobs; run=run, gate=gate, id=gen_job_id, reset=clear_outputs) do job
     CUDA.functional() && CUDA.device!(job.device_id-1)
-    lane = take!(free_lanes[job.device_id])
+    TUI.job_started!(board, job.device_id, job_label(job))
     try
-      _run_one_gen_job!(board, job; slot=(job.device_id - 1) * lanes + lane)
+      _run_one_gen_job!(job)
     finally
-      put!(free_lanes[job.device_id], lane)
+      TUI.job_finished!(board, job.device_id, job_label(job))
     end
+  end
+  return max_batch == 1 ? run_all() : Experiments.TrainingBroker.with_training_broker(run_all; max_batch)
+end
+
+job_label(job::GenJob) = isempty(job.spec.group) ? string(job.spec.name, "_", job.spec.variant) :
+                         string(job.spec.name, "_", job.spec.variant, " [", job.spec.group, "]")
+
+# A job without a configuration writes its geometry results beside the other jobs'
+# (see _run_one_gen_job!), so clearing it for a retry removes that folder as well.
+geometry_root(job::GenJob) = job.spec.config === nothing ? dirname(job.output_dir) : job.output_dir
+function clear_outputs(job::GenJob)
+  rm(job.output_dir; recursive=true, force=true)
+  if job.spec.name in GEOMETRY_EXPERIMENTS && job.spec.config === nothing
+    rm(joinpath(geometry_root(job), String(job.spec.name), String(job.spec.representation)); recursive=true, force=true)
   end
 end
 
@@ -268,22 +291,17 @@ function config_keywords(spec)
     checkpoint_interval=Int(t["checkpoint_epochs"]),metrics_interval=Int(t["metrics_interval"]),input_encoding=Symbol(m["input_encoding"]))
 end
 
-function _run_one_gen_job!(board::TUI.GPUBoard, job::GenJob; slot::Int=job.device_id)
+function _run_one_gen_job!(job::GenJob)
   mkpath(job.output_dir)
   kwargs = config_keywords(job.spec)
   cfg = Experiments.ExperimentConfig(; kwargs...)
   tag = string(job.spec.name, "_", job.spec.variant)
-  label = isempty(job.spec.group) ? tag : string(tag, " [", job.spec.group, "]")
-  TUI.update!(board, slot; variant=label)
 
   if job.spec.name in GEOMETRY_EXPERIMENTS
-    geometry_cfg = cfg
-    geometry_root = job.spec.config === nothing ? dirname(job.output_dir) : job.output_dir
-    result = run_geometry(geometry_cfg, job.spec.name;
-      output_root=geometry_root, ng=job.spec.Ng)
-    cp(joinpath(geometry_root, String(job.spec.name), String(cfg.representation), "panelset.json"),
+    root = geometry_root(job)
+    result = run_geometry(cfg, job.spec.name; output_root=root, ng=job.spec.Ng)
+    cp(joinpath(root, String(job.spec.name), String(cfg.representation), "panelset.json"),
        joinpath(job.output_dir, "panelset.json"); force=true)
-    TUI.update!(board, slot; variant=string(label, " ✓"))
     return result
   end
 
@@ -311,8 +329,6 @@ function _run_one_gen_job!(board::TUI.GPUBoard, job::GenJob; slot::Int=job.devic
   # viewer can load it the same way it loads data/shared_*.json.
   out_path = joinpath(job.output_dir, "panelset.json")
   Experiments.save_experiment(out_path, ps)
-
-  TUI.update!(board, slot; variant=string(label, " ✓"))
   return ps
 end
 
